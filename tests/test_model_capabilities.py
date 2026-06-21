@@ -347,3 +347,80 @@ class TestSpeedConfigPlumbing:
             fast_mode=False,
         )
         assert BETA_HEADER_FAST_MODE not in headers
+
+
+class TestDetectFamilyFable:
+    """Fable models must be recognized as their own family, not 'sonnet'.
+
+    Regression guard for the temperature-rejection bug: fable models
+    were defaulting to 'sonnet' (supports_sampling=True), so `temperature`
+    was sent and rejected with
+    `invalid_request_error: temperature is deprecated for this model`.
+    """
+
+    def test_fable_family(self):
+        assert AnthropicProvider._detect_family("claude-fable-5") == "fable"
+
+    def test_fable_family_with_snapshot(self):
+        assert AnthropicProvider._detect_family("claude-fable-5-20260101") == "fable"
+
+    def test_sonnet_still_detected(self):
+        # Regression: existing families must be unaffected by the fable addition.
+        assert (
+            AnthropicProvider._detect_family("claude-sonnet-4-5-20250929") == "sonnet"
+        )
+
+    def test_opus_still_detected(self):
+        assert AnthropicProvider._detect_family("claude-opus-4-6-20260101") == "opus"
+
+    def test_haiku_still_detected(self):
+        assert AnthropicProvider._detect_family("claude-haiku-3-5-20250929") == "haiku"
+
+
+class TestGetCapabilitiesFable:
+    """Fable mirrors latest-Sonnet capabilities but disables sampling."""
+
+    def test_fable_disables_sampling(self):
+        """The core fix: fable must never advertise sampling support."""
+        caps = AnthropicProvider._get_capabilities("claude-fable-5")
+        assert caps.family == "fable"
+        assert caps.supports_sampling is False
+
+    def test_fable_mirrors_latest_sonnet(self):
+        """Fable gets 1M context + extended/adaptive thinking like latest Sonnet."""
+        caps = AnthropicProvider._get_capabilities("claude-fable-5")
+        assert caps.supports_1m is True
+        assert caps.supports_thinking is True
+        assert caps.supports_adaptive_thinking is True
+        assert caps.default_thinking_budget == 32000
+
+    def test_fable_gets_1m_beta_header(self):
+        """supports_1m only works if the beta header is actually sent."""
+        from amplifier_module_provider_anthropic import BETA_HEADER_1M_CONTEXT
+
+        provider = AnthropicProvider(api_key="test-key", config={"max_retries": 0})
+        caps = AnthropicProvider._get_capabilities("claude-fable-5")
+        headers = provider._build_request_beta_headers(
+            model_id="claude-fable-5",
+            request_caps=caps,
+            tools_present=False,
+            resolved_thinking_type=None,
+        )
+        assert BETA_HEADER_1M_CONTEXT in headers
+
+
+class TestSonnetSamplingRegression:
+    """Sonnet/Opus/Haiku must still report supports_sampling=True."""
+
+    def test_sonnet_supports_sampling(self):
+        caps = AnthropicProvider._get_capabilities("claude-sonnet-4-5-20250929")
+        assert caps.supports_sampling is True
+
+    def test_haiku_supports_sampling(self):
+        caps = AnthropicProvider._get_capabilities("claude-haiku-3-5-20250929")
+        assert caps.supports_sampling is True
+
+    def test_opus_45_supports_sampling(self):
+        # Opus < 4.7 still supports sampling; only 4.7+ disables it.
+        caps = AnthropicProvider._get_capabilities("claude-opus-4-5-20251101")
+        assert caps.supports_sampling is True

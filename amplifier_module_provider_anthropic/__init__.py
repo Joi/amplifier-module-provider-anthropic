@@ -797,11 +797,12 @@ class AnthropicProvider:
         response = await self.client.models.list()
         api_models = list(response.data)
 
-        # Group models by family (opus, haiku, sonnet)
+        # Group models by family (opus, haiku, sonnet, fable)
         families: dict[str, list[tuple[str, str, str]]] = {
             "opus": [],
             "haiku": [],
             "sonnet": [],
+            "fable": [],
         }
 
         for model in api_models:
@@ -866,7 +867,7 @@ class AnthropicProvider:
     def _detect_family(model_id: str) -> str:
         """Detect the Claude model family from a model ID string."""
         model_lower = model_id.lower()
-        for family in ("opus", "sonnet", "haiku"):
+        for family in ("opus", "sonnet", "haiku", "fable"):
             if family in model_lower:
                 return family
         return "sonnet"  # Default to sonnet for unknown models
@@ -956,6 +957,28 @@ class AnthropicProvider:
                 supports_1m=is_46_plus,
                 supports_thinking=True,
                 supports_adaptive_thinking=is_46_plus,
+                default_thinking_budget=32000,
+                capability_tags=(
+                    "tools",
+                    "thinking",
+                    "streaming",
+                    "json_mode",
+                    "vision",
+                ),
+            )
+
+        if family == "fable":
+            # Fable models mirror the latest Sonnet capabilities (1M context,
+            # extended + adaptive thinking) but REJECT sampling parameters:
+            # sending `temperature` returns
+            # `invalid_request_error: temperature is deprecated for this model`.
+            # Hence supports_sampling=False so `temperature` is never sent.
+            return ModelCapabilities(
+                family="fable",
+                supports_1m=True,
+                supports_thinking=True,
+                supports_adaptive_thinking=True,
+                supports_sampling=False,
                 default_thinking_budget=32000,
                 capability_tags=(
                     "tools",
@@ -1137,7 +1160,10 @@ class AnthropicProvider:
             if version == (0, 0):
                 return False
             return (4, 6) <= version < (4, 8)
-        return family == "sonnet" and (version == (0, 0) or version >= (4, 0))
+        # Fable mirrors latest-Sonnet 1M support, so it needs the beta header too.
+        return family in ("sonnet", "fable") and (
+            version == (0, 0) or version >= (4, 0)
+        )
 
     def _should_add_interleaved_beta(
         self,

@@ -220,6 +220,7 @@ def compute_cost(
     output_tokens: int = 0,
     cache_read_input_tokens: int = 0,
     cache_creation_input_tokens: int = 0,
+    cache_creation_1h_input_tokens: int = 0,
     speed: str | None = None,
 ) -> Decimal | None:
     """Return the USD cost for an Anthropic API call as a :class:`~decimal.Decimal`.
@@ -237,8 +238,14 @@ def compute_cost(
     cache_read_input_tokens:
         Tokens served from the prompt cache (cheaper than fresh input).
     cache_creation_input_tokens:
-        Tokens written to the prompt cache (slightly more expensive than
-        fresh input).
+        Total tokens written to the prompt cache (5-minute + 1-hour tiers).
+        Matches Anthropic's ``usage.cache_creation_input_tokens``.
+    cache_creation_1h_input_tokens:
+        Subset of *cache_creation_input_tokens* written to the 1-hour tier
+        (``usage.cache_creation.ephemeral_1h_input_tokens``). These bill at 2x
+        base input; the remaining 5-minute portion bills at
+        ``cache_write_per_m``. Defaults to 0, so callers that don't split the
+        breakdown get the prior all-5-minute pricing.
     speed:
         When ``'fast'`` AND *model* is in :data:`_FAST_ELIGIBLE_MODELS` a 2x
         multiplier is applied; any other value leaves cost unchanged.
@@ -262,9 +269,15 @@ def compute_cost(
         cost += Decimal(cache_read_input_tokens) * rates["cache_read_per_m"] / _PER_M
 
     if cache_creation_input_tokens > 0:
-        cost += (
-            Decimal(cache_creation_input_tokens) * rates["cache_write_per_m"] / _PER_M
+        # Split out the 1-hour tier: it bills at 2x base input, the 5-minute
+        # remainder at cache_write_per_m (1.25x base). Clamp so a caller that
+        # only passes the 1h count (== total) still prices correctly.
+        tokens_1h = min(
+            max(cache_creation_1h_input_tokens, 0), cache_creation_input_tokens
         )
+        tokens_5m = cache_creation_input_tokens - tokens_1h
+        cost += Decimal(tokens_5m) * rates["cache_write_per_m"] / _PER_M
+        cost += Decimal(tokens_1h) * (rates["input_per_m"] * 2) / _PER_M
 
     if speed == "fast" and model in _FAST_ELIGIBLE_MODELS:
         cost *= 2

@@ -604,6 +604,24 @@ class AnthropicProvider:
             "filtered", True
         )  # Filter to curated model list by default
         self.enable_prompt_caching = self.config.get("enable_prompt_caching", True)
+        # Prompt-cache TTL for every cache breakpoint. "5m" (default) is the
+        # standard 5-minute ephemeral tier; "1h" opts into the 1-hour tier,
+        # which survives human-paced gaps > 5 min so the next call reuses the
+        # cache instead of re-writing the full context. The 1h write bills at
+        # 2x base input (vs 1.25x for 5m) -- see _cost.py. No beta header
+        # required.
+        self.cache_ttl = self.config.get("cache_ttl", "5m")
+        # Validate at config load, not at API time: the value is passed verbatim
+        # into cache_control.ttl, and anything the API doesn't accept ("2h",
+        # "1hr", 3600, a trailing space) would 400 EVERY request. Fail safe to
+        # the default rather than let an activation typo take the provider down.
+        if self.cache_ttl not in ("5m", "1h"):
+            logger.warning(
+                "[PROVIDER] Invalid cache_ttl %r (allowed: '5m', '1h') -- "
+                "falling back to '5m' to avoid 400ing every request.",
+                self.cache_ttl,
+            )
+            self.cache_ttl = "5m"
         self.enable_web_search = self.config.get(
             "enable_web_search", False
         )  # Enable native web search tool
@@ -2156,7 +2174,7 @@ class AnthropicProvider:
 
         # Add cache_control if enabled
         if self.enable_prompt_caching:
-            block["cache_control"] = {"type": "ephemeral"}
+            block["cache_control"] = self._cache_control()
 
         return [block]
 
@@ -3729,6 +3747,18 @@ class AnthropicProvider:
 
         return tool
 
+    def _cache_control(self) -> dict[str, Any]:
+        """Build the cache_control block honouring the configured cache_ttl.
+
+        Returns bare ``{"type": "ephemeral"}`` for the default 5-minute tier
+        (byte-identical to prior behaviour, preserving existing cache keys) and
+        adds ``"ttl": "1h"`` only when a non-default TTL is configured.
+        """
+        cc: dict[str, Any] = {"type": "ephemeral"}
+        if self.cache_ttl and self.cache_ttl != "5m":
+            cc["ttl"] = self.cache_ttl
+        return cc
+
     def _apply_tool_cache_control(
         self, tools: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
@@ -3747,7 +3777,7 @@ class AnthropicProvider:
             return tools
 
         # Add cache_control to last tool
-        tools[-1]["cache_control"] = {"type": "ephemeral"}
+        tools[-1]["cache_control"] = self._cache_control()
         return tools
 
     def _apply_message_cache_control(
@@ -3895,6 +3925,14 @@ class AnthropicProvider:
 
         usage = Usage(**usage_kwargs)
 
+        # Per-TTL cache-creation breakdown (Anthropic returns a `cache_creation`
+        # object with ephemeral_5m/1h counts). The 1h subset bills at 2x base.
+        # Guard with isinstance so a missing field, None, or a test mock all
+        # collapse to 0 (all-5-minute pricing) rather than corrupting the cost.
+        _cache_creation_obj = getattr(response.usage, "cache_creation", None)
+        _cc_1h = getattr(_cache_creation_obj, "ephemeral_1h_input_tokens", 0)
+        cache_creation_1h = _cc_1h if isinstance(_cc_1h, int) else 0
+
         cost = compute_cost(
             response.model,
             input_tokens=response.usage.input_tokens,
@@ -3907,6 +3945,7 @@ class AnthropicProvider:
                 response.usage, "cache_creation_input_tokens", 0
             )
             or 0,
+            cache_creation_1h_input_tokens=cache_creation_1h,
             speed=getattr(response.usage, "speed", None),
         )
         usage = usage.model_copy(update={"cost_usd": cost})

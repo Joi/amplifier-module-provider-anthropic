@@ -2298,6 +2298,11 @@ class AnthropicProvider:
             # Add web search tool at the beginning (native tools typically come first)
             params["tools"].insert(0, web_search_tool)
             logger.info("[PROVIDER] Native web search tool enabled")
+
+        # All cache_control markers (system + tools + messages) are final here.
+        # Enforce Anthropic's 4-breakpoint ceiling before the request goes out.
+        self._enforce_cache_breakpoint_budget(params)
+
         resolved_thinking_type: str | None = None
 
         # Enable extended thinking if requested (equivalent to OpenAI's reasoning)
@@ -3750,39 +3755,133 @@ class AnthropicProvider:
         tools[-1]["cache_control"] = {"type": "ephemeral"}
         return tools
 
+    # Anthropic rejects a request carrying more than this many cache_control
+    # breakpoints across tools + system + messages.
+    _MAX_CACHE_BREAKPOINTS = 4
+
+    @staticmethod
+    def _count_cache_breakpoints(params: dict[str, Any]) -> int:
+        """Count cache_control markers across system + tools + messages."""
+        total = 0
+        system = params.get("system")
+        if isinstance(system, list):
+            total += sum(
+                1 for b in system if isinstance(b, dict) and "cache_control" in b
+            )
+        for tool in params.get("tools") or []:
+            if isinstance(tool, dict) and "cache_control" in tool:
+                total += 1
+        for msg in params.get("messages") or []:
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(content, list):
+                total += sum(
+                    1 for b in content if isinstance(b, dict) and "cache_control" in b
+                )
+        return total
+
+    def _enforce_cache_breakpoint_budget(self, params: dict[str, Any]) -> None:
+        """Keep total cache_control breakpoints within Anthropic's limit.
+
+        We spend up to 4 (system + tools + last two messages), leaving zero
+        headroom, so a message that arrives already carrying a cache_control —
+        or any future marking site — would push the request to 5 and hard-400.
+        As a defensive net, drop the breakpoints WE add to messages, penultimate
+        first (least valuable) then last, one at a time until within budget.
+        Removing breakpoints only reduces caching; it can never cause a 400.
+        """
+        limit = self._MAX_CACHE_BREAKPOINTS
+        if self._count_cache_breakpoints(params) <= limit:
+            return
+        messages = params.get("messages") or []
+        for idx in (-2, -1):  # penultimate before last
+            if len(messages) < abs(idx):
+                continue
+            msg = messages[idx]
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if isinstance(block, dict) and "cache_control" in block:
+                    del block["cache_control"]
+                    if self._count_cache_breakpoints(params) <= limit:
+                        return
+        if self._count_cache_breakpoints(params) > limit:
+            logger.warning(
+                "[PROVIDER] cache_control breakpoints still exceed %d after "
+                "dropping provider-added message markers — request may 400. "
+                "Check for caller-supplied cache_control on tools/system/messages.",
+                limit,
+            )
+
+    def _mark_message_cache_control(self, msg: dict[str, Any]) -> dict[str, Any]:
+        """Put cache_control on the last CACHEABLE content block of a message.
+
+        The API rejects cache_control on ``thinking`` / ``redacted_thinking``
+        blocks, so walk backwards past them to the last eligible block (text,
+        tool_use, tool_result, …). A stored assistant turn can be thinking-only
+        (see _convert_messages: thinking_block with empty content -> a lone
+        thinking block); if a message has no eligible block, leave it unmarked
+        so the caller degrades to marking only the other message rather than
+        emitting an invalid payload that 400s thinking-enabled sessions.
+
+        Returns the (possibly replaced) message dict — a str-content message is
+        converted to a one-block array so the marker has somewhere to live.
+        """
+        content = msg.get("content")
+        if isinstance(content, list) and content:
+            for block in reversed(content):
+                if isinstance(block, dict) and block.get("type") not in (
+                    "thinking",
+                    "redacted_thinking",
+                ):
+                    block["cache_control"] = {"type": "ephemeral"}
+                    break
+            # No eligible (non-thinking) block -> leave this message unmarked.
+        elif isinstance(content, str):
+            msg = {
+                **msg,
+                "content": [
+                    {
+                        "type": "text",
+                        "text": content,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            }
+        return msg
+
     def _apply_message_cache_control(
         self, messages: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        """Add cache_control to last content block of last message.
+        """Add cache_control to the last content block of the last TWO messages.
 
-        Per Anthropic spec: this creates a checkpoint at the end of
-        conversation history, caching the full context.
+        The final message is frequently a volatile per-request ephemeral
+        injection (loop-streaming appends skills-visibility / status-context /
+        routing context that is NOT stored in history and changes every call —
+        the status-context timestamp alone differs each request). A breakpoint
+        only on that last message writes a cache prefix that includes the
+        volatile tail, so it can never be re-read once history grows — cache_read
+        stays frozen while cache_write balloons.
 
-        Args:
-            messages: Anthropic-formatted message list
+        Marking the penultimate message too gives a breakpoint on the last
+        STABLE (stored) message: its prefix survives across turns and hits the
+        cache, while the ephemeral tail after it rides as ordinary (cheaper)
+        uncached input. Costs one extra breakpoint — system + tools + 2
+        messages = 4, the maximum Anthropic allows (see
+        _enforce_cache_breakpoint_budget for the safety net).
 
-        Returns:
-            Same list with cache_control on last message's last block
+        Full remediation also requires loop-streaming to append ephemeral
+        context as a single trailing message rather than concatenating it into
+        the last stored tool-result; this change is the provider half and is
+        safe/additive on its own (it can only add cache points).
         """
         if not messages or not self.enable_prompt_caching:
             return messages
 
-        last_msg = messages[-1]
-        content = last_msg.get("content")
-
-        # Handle different content formats
-        if isinstance(content, list) and content:
-            # Array of content blocks - mark last block
-            content[-1]["cache_control"] = {"type": "ephemeral"}
-        elif isinstance(content, str):
-            # String content - convert to block array with cache marker
-            last_msg["content"] = [
-                {
-                    "type": "text",
-                    "text": content,
-                    "cache_control": {"type": "ephemeral"},
-                }
-            ]
+        n = len(messages)
+        for i in (n - 1, n - 2):
+            if i >= 0:
+                messages[i] = self._mark_message_cache_control(messages[i])
 
         return messages
 

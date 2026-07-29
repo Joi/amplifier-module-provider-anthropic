@@ -150,8 +150,13 @@ _RATES: dict[str, dict[str, Decimal]] = {
     },
     # ------------------------------------------------------------------
     # Claude Haiku 3.5  ($0.80 / $4.00 / $0.08 / $1.00)
+    # Real snapshot id is "claude-3-5-haiku-20241022" (family-first, not
+    # "haiku-3-5"). compute_cost() does an exact _RATES.get(), so the
+    # previous "claude-haiku-3-5-20250929" key (reversed family/version
+    # order, and that date belongs to Sonnet 4.5) matched nothing --
+    # every Haiku 3.5 call was silently costed at zero.
     # ------------------------------------------------------------------
-    "claude-haiku-3-5-20250929": {
+    "claude-3-5-haiku-20241022": {
         "input_per_m": Decimal("0.80"),
         "output_per_m": Decimal("4.00"),
         "cache_read_per_m": Decimal("0.08"),

@@ -406,3 +406,27 @@ def test_opus_5_fast_mode_multiplier():
         speed="fast",
     )
     assert fast == standard * 2
+
+# ---------------------------------------------------------------------------
+# Claude Haiku 3.5 pricing: real snapshot id, not the reversed placeholder
+#
+# Regression for a silent-zero-cost bug: the _RATES key used to be
+# "claude-haiku-3-5-20250929" -- family/version order reversed relative to
+# every other id in this table (family-first: "claude-3-5-haiku-...", not
+# "claude-haiku-3-5-..."), and that date belongs to Sonnet 4.5, not Haiku.
+# compute_cost() does an exact _RATES.get(), so the wrong key matched
+# nothing and every Haiku 3.5 call was costed at None (never Decimal('0'),
+# just silently untracked).
+# ---------------------------------------------------------------------------
+def test_haiku_35_real_snapshot_id_is_priced():
+    """The real snapshot id "claude-3-5-haiku-20241022" must resolve to a
+    non-None, non-zero cost."""
+    result = compute_cost("claude-3-5-haiku-20241022", input_tokens=1_000_000)
+    assert result == Decimal("0.80"), f"Expected Decimal('0.80'), got {result!r}"
+
+
+def test_haiku_35_old_reversed_id_no_longer_matches():
+    """The old, wrong key must not silently reappear -- confirms the rename,
+    not just an additional alias."""
+    assert compute_cost("claude-haiku-3-5-20250929", input_tokens=1_000_000) is None
+

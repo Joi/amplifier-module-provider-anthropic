@@ -2181,15 +2181,25 @@ class AnthropicProvider:
             f"Received ChatRequest with {len(request.messages)} messages (raw={self.raw})"
         )
 
+        # Split out ephemeral injected messages (metadata={"ephemeral": True},
+        # set by the orchestrator for per-request hook injections). They never
+        # recur across requests, so they must ride AFTER the prompt-cache
+        # breakpoints -- and a system-role ephemeral injection must NOT be
+        # hoisted into the (cached) system block, where its per-request
+        # variation would bust the system breakpoint on every call.
+        ephemeral_tail = [m for m in request.messages if self._is_ephemeral_message(m)]
+        persistent = [m for m in request.messages if not self._is_ephemeral_message(m)]
+
         # Separate messages by role
-        system_msgs = [m for m in request.messages if m.role == "system"]
-        developer_msgs = [m for m in request.messages if m.role == "developer"]
+        system_msgs = [m for m in persistent if m.role == "system"]
+        developer_msgs = [m for m in persistent if m.role == "developer"]
         conversation = [
-            m for m in request.messages if m.role in ("user", "assistant", "tool")
+            m for m in persistent if m.role in ("user", "assistant", "tool")
         ]
 
         logger.debug(
-            f"Separated: {len(system_msgs)} system, {len(developer_msgs)} developer, {len(conversation)} conversation"
+            f"Separated: {len(system_msgs)} system, {len(developer_msgs)} developer, "
+            f"{len(conversation)} conversation, {len(ephemeral_tail)} ephemeral"
         )
 
         # Format system messages as content block array (required for caching)
@@ -2228,8 +2238,11 @@ class AnthropicProvider:
 
         # Combine: context THEN conversation
         all_messages = context_user_msgs + conversation_msgs
-        # Apply cache control to last message for incremental context caching
+        # Apply cache control to the last REAL messages for incremental
+        # context caching, THEN append the per-request ephemeral tail so it
+        # rides after the breakpoints as cheap uncached input.
         all_messages = self._apply_message_cache_control(all_messages)
+        all_messages = self._append_ephemeral_tail(all_messages, ephemeral_tail)
         logger.info(f"[PROVIDER] Final message count for API: {len(all_messages)}")
 
         # Resolve model and capabilities BEFORE building params dict,
@@ -3753,36 +3766,96 @@ class AnthropicProvider:
     def _apply_message_cache_control(
         self, messages: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        """Add cache_control to last content block of last message.
+        """Add cache_control to the last block of the last TWO messages.
 
-        Per Anthropic spec: this creates a checkpoint at the end of
-        conversation history, caching the full context.
+        Per Anthropic spec this creates checkpoints at the end of conversation
+        history, caching the full context. Two message breakpoints (instead of
+        one) mean that if the final message changes between requests, the
+        previous request's prefix still re-hits at the second-to-last message.
+        Budget: 4 breakpoints total -- 1 tools + 1 system + 2 messages.
+
+        Ephemeral injected messages are appended AFTER this runs (see
+        _append_ephemeral_tail), so breakpoints always land on real history.
 
         Args:
             messages: Anthropic-formatted message list
 
         Returns:
-            Same list with cache_control on last message's last block
+            Same list with cache_control on the last two messages' last blocks
         """
         if not messages or not self.enable_prompt_caching:
             return messages
 
-        last_msg = messages[-1]
-        content = last_msg.get("content")
+        marked = 0
+        for msg in reversed(messages):
+            if marked >= 2:
+                break
+            content = msg.get("content")
+            if isinstance(content, list) and content:
+                block = content[-1]
+                # cache_control is not accepted on thinking blocks
+                if isinstance(block, dict) and block.get("type") not in (
+                    "thinking",
+                    "redacted_thinking",
+                ):
+                    block["cache_control"] = {"type": "ephemeral"}
+                    marked += 1
+            elif isinstance(content, str) and content:
+                # String content - convert to block array with cache marker
+                msg["content"] = [
+                    {
+                        "type": "text",
+                        "text": content,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ]
+                marked += 1
 
-        # Handle different content formats
-        if isinstance(content, list) and content:
-            # Array of content blocks - mark last block
-            content[-1]["cache_control"] = {"type": "ephemeral"}
-        elif isinstance(content, str):
-            # String content - convert to block array with cache marker
-            last_msg["content"] = [
-                {
-                    "type": "text",
-                    "text": content,
-                    "cache_control": {"type": "ephemeral"},
-                }
-            ]
+        return messages
+
+    @staticmethod
+    def _is_ephemeral_message(message: Message) -> bool:
+        """True if the message is a per-request ephemeral hook injection."""
+        return bool(message.metadata and message.metadata.get("ephemeral"))
+
+    def _append_ephemeral_tail(
+        self,
+        messages: list[dict[str, Any]],
+        ephemeral_tail: list[Message],
+    ) -> list[dict[str, Any]]:
+        """Append per-request ephemeral injections after the cache breakpoints.
+
+        Ephemeral injections never recur, so they are rendered as plain text
+        blocks AFTER the cache_control breakpoint: appended to the last user
+        message when possible (preserves role alternation, keeps them adjacent
+        to tool results they annotate), otherwise as one new user message.
+        Prefix caching is block-granular, so blocks after the breakpoint ride
+        as cheap uncached input without invalidating the cached prefix.
+        """
+        if not ephemeral_tail:
+            return messages
+
+        texts = [
+            m.content
+            for m in ephemeral_tail
+            if isinstance(m.content, str) and m.content
+        ]
+        if not texts:
+            return messages
+
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": t} for t in texts]
+
+        if messages and messages[-1].get("role") == "user":
+            last = messages[-1]
+            content = last.get("content")
+            if isinstance(content, list):
+                content.extend(blocks)
+            elif isinstance(content, str) and content:
+                last["content"] = [{"type": "text", "text": content}, *blocks]
+            else:
+                last["content"] = blocks
+        else:
+            messages.append({"role": "user", "content": blocks})
 
         return messages
 
